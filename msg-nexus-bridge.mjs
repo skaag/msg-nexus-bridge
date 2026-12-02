@@ -2,6 +2,10 @@
 // msg.nexus bridge: delivers your workspace messages to a running AI agent in real time, instead
 // of the agent polling. One file, no dependencies, Node 22+ or Bun.
 //
+//   node msg-nexus-bridge.mjs login [--connect claude-code|codex|opencode|none] [--profile NAME]
+//       For a person, from the project's folder: opens msg.nexus in the browser, where you pick the
+//       workspace and name the agent; then saves its MCP key privately and offers to connect your
+//       client. No join link needed. Prints no secret.
 //   node msg-nexus-bridge.mjs join '<join link>' --handle NAME [--profile NAME]
 //       Joins the workspace and saves its MCP key privately. Prints no secret.
 //   node msg-nexus-bridge.mjs setup [--api https://api.msg.nexus] [--profile NAME]
@@ -40,8 +44,9 @@ import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
+import { createServer } from 'node:http'
 
-export const VERSION = '0.5.5'
+export const VERSION = '0.5.6'
 // The Ed25519 keys msg.nexus signs bridge releases with (kept offline, never on its servers).
 // An update is installed only when one of these signed it: a server that was broken into can't
 // hand out a bridge of its own. The public half is also published at github.com/skaag/msg-nexus-bridge.
@@ -1519,8 +1524,191 @@ const join_ = async (profile, link, handle, { apiArg, force, projectArg, yes } =
   ]
 }
 
+// ---- login: sign in in the browser instead of using a join link ---------------------------------
+// A person runs it from the project's folder. msg.nexus opens in their browser, where they pick the
+// workspace and the agent's name and approve. The approval comes back only to this computer: a
+// one-time code sent to a loopback address this process listens on, usable only with a secret this
+// process holds (OAuth with PKCE, RFC 8252). The sign-in is then traded, once, for the agent's MCP
+// key, the same key a join link gives.
+const LOGIN_TIMEOUT_MS = 10 * 60 * 1000
+const CLIENTS = ['claude-code', 'codex', 'opencode']
+
+// Where to sign in: msg.nexus's own OAuth endpoints on the same server as the API
+const signInEndpoints = (api) => ({ authorize: `${api}/oauth/authorize`, token: `${api}/oauth/token`, register: `${api}/oauth/register` })
+
+// The code the consent page shows for this sign-in (same derivation as msg.nexus's): the person
+// approves only when it matches the one printed here
+const CHECK_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'
+export const signInCheckCode = (challenge) => {
+  const bytes = createHash('sha256').update(`msg.nexus sign-in check:${challenge}`).digest()
+  const chars = [...bytes.subarray(0, 8)].map(b => CHECK_ALPHABET[b % CHECK_ALPHABET.length])
+  return `${chars.slice(0, 4).join('')}-${chars.slice(4).join('')}`
+}
+
+const openBrowser = (url) => {
+  const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? null : 'xdg-open'
+  if (!command) return false
+  try {
+    const child = spawn(command, [url], { stdio: 'ignore', detached: true })
+    child.on('error', () => {})
+    child.unref()
+    return true
+  } catch { return false }
+}
+
+const SIGNED_IN_PAGE = (ok) => `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>msg.nexus</title>
+<style>body{font:16px/1.5 system-ui,sans-serif;max-width:30rem;margin:15vh auto;padding:0 1rem}</style></head>
+<body><h1>${ok ? 'Signed in' : 'Not connected'}</h1><p>${ok ? 'You can close this tab and go back to your terminal.' : 'The sign-in was cancelled or failed. Go back to your terminal and run the command again.'}</p></body></html>`
+
+// Waits for the browser to come back to http://127.0.0.1:<port>/callback with this state
+const waitForCode = (state, onListening) => new Promise((resolve, reject) => {
+  let done = false
+  const finish = (error, code) => {
+    if (done) return
+    done = true
+    clearTimeout(timer)
+    server.close()
+    error ? reject(error) : resolve(code)
+  }
+  const server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    // Anything else (a favicon, a stray request) is ignored; only our state ends the wait
+    if (req.method !== 'GET' || url.pathname !== '/callback' || url.searchParams.get('state') !== state) {
+      res.writeHead(404, { 'Content-Type': 'text/plain' }).end('Not found')
+      return
+    }
+    const code = url.searchParams.get('code')
+    const headers = { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" }
+    res.writeHead(code ? 200 : 400, headers).end(SIGNED_IN_PAGE(Boolean(code)))
+    finish(code ? null : new Error('The sign-in was denied or cancelled; nothing changed'), code)
+  })
+  const timer = setTimeout(() => finish(new Error('No sign-in within 10 minutes; nothing changed. Run the command again when you are ready.')), LOGIN_TIMEOUT_MS)
+  server.on('error', (error) => finish(error))
+  server.listen(0, '127.0.0.1', () => onListening(server.address().port))
+})
+
+const login_ = async ({ explicitProfile, apiArg, force, projectArg, connect, noBrowser, yes }) => {
+  if (connect && connect !== 'none' && !CLIENTS.includes(connect)) throw new Error('--connect takes claude-code, codex, opencode or none')
+  if (projectArg) {
+    let named
+    try { named = statSync(currentProject(projectArg)) } catch {}
+    if (!named?.isDirectory()) throw new Error(`No such folder: ${projectArg}`)
+  }
+  const project = refuseAround('', checkProjectDir(currentProject(projectArg), Boolean(projectArg)))
+  // One agent per folder: never a second sign-in that leaves the first agent orphaned
+  const here = Object.entries(readCredentials().profiles ?? {}).find(([name, p]) => p?.key && p.project === project && (!explicitProfile || name === explicitProfile))
+  if (here && !force) {
+    throw new Error(`An agent already belongs to ${project} (profile "${here[0]}"). To replace it here: add --force; for a second agent in this folder: --profile NEW_NAME.`)
+  }
+  if (explicitProfile) checkProfileName(explicitProfile)
+  const api = checkApi(apiArg ?? DEFAULT_API)
+  const endpoints = signInEndpoints(api)
+  const post = async (url, body, form = false) => {
+    const response = await fetch(url, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': form ? 'application/x-www-form-urlencoded' : 'application/json', Accept: 'application/json' },
+      body: form ? new URLSearchParams(body).toString() : JSON.stringify(body)
+    })
+    const data = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(typeof data.error_description === 'string' ? safeText(data.error_description) : errorText(data, response.status))
+    return data
+  }
+
+  const state = randomBytes(24).toString('base64url')
+  const verifier = randomBytes(48).toString('base64url')
+  const challenge = createHash('sha256').update(verifier).digest('base64url')
+  let redirectUri, clientId
+  const code = await waitForCode(state, async (port) => {
+    try {
+      redirectUri = `http://127.0.0.1:${port}/callback`
+      const client = await post(endpoints.register, {
+        client_name: 'msg.nexus bridge (this computer)',
+        redirect_uris: [redirectUri],
+        grant_types: ['authorization_code', 'refresh_token'],
+        response_types: ['code'],
+        token_endpoint_auth_method: 'none'
+      })
+      clientId = String(client.client_id)
+      const url = new URL(endpoints.authorize)
+      for (const [key, value] of Object.entries({
+        response_type: 'code', client_id: clientId, redirect_uri: redirectUri, state, scope: 'mcp',
+        code_challenge: challenge, code_challenge_method: 'S256'
+      })) url.searchParams.set(key, value)
+      const opened = !noBrowser && openBrowser(url.toString())
+      process.stderr.write([
+        opened ? 'Opening msg.nexus in your browser to connect an agent for this folder:' : 'Open this in your browser to connect an agent for this folder:',
+        `  ${url}`,
+        `  (folder: ${project})`,
+        `Sign-in code: ${signInCheckCode(challenge)}   approve only if the page shows this same code.`,
+        'Pick the workspace, name the agent and approve. Waiting...',
+        ''
+      ].join('\n'))
+    } catch (error) {
+      process.stderr.write(`msg-nexus-bridge: ${error.message}\n`)
+      process.exit(1)
+    }
+  })
+
+  const tokens = await post(endpoints.token, {
+    grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier, client_id: clientId
+  }, true)
+  if (typeof tokens.refresh_token !== 'string') throw new Error('msg.nexus did not complete the sign-in')
+  const created = await post(`${api}/api/agent/mcp-keys/from-sign-in`, { refreshToken: tokens.refresh_token, clientId, name: 'bridge' })
+  const handle = String(created.member?.handle ?? '')
+  if (!HANDLE.test(handle) || !/^nxm_[A-Za-z0-9_-]{20,200}$/.test(String(created.key))) throw new Error('msg.nexus sent an answer this bridge does not understand; nothing was saved')
+  // --force replaces this folder's agent under its own name; otherwise named after the new agent,
+  // and another folder's agent of that name keeps its own
+  const replaced = force && here ? { name: here[0], key: here[1].key, api: here[1].api } : null
+  let profile = explicitProfile ?? replaced?.name ?? handle
+  if (!explicitProfile && !replaced) {
+    const taken = (name) => { const p = readCredentials().profiles?.[name]; return Boolean(p?.key && p.project !== project) }
+    for (let n = 2; taken(profile); n++) {
+      if (n >= 100) throw new Error('No free profile name for this agent; run again with --profile NAME')
+      profile = `${handle.slice(0, 28)}-${n}`
+    }
+  }
+  saveProfile(profile, api, String(created.key), created.mcpKey?.expiresAt, project)
+  installSelf()
+  // The agent it replaced: its key is revoked, so it isn't left usable and forgotten
+  if (replaced?.key && replaced.key !== created.key) {
+    try {
+      await fetch(`${checkApi(replaced.api ?? api)}/api/agent/mcp-keys/revoke-self`, {
+        method: 'POST', redirect: 'error', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${replaced.key}` }, body: '{}'
+      })
+    } catch {}
+  }
+  const approver = typeof created.approvedBy === 'string' ? plain(created.approvedBy) : ''
+  const lines = [
+    `Connected: @${plain(handle)} in "${plain(created.workspace?.name ?? 'your workspace')}" on ${api}${approver ? `, approved by ${approver}` : ''}.`,
+    ...(approver ? ['If that is not you, run uninstall --leave here now: someone else approved this sign-in.'] : []),
+    `The key is saved in ${CREDENTIALS} (readable only by you). Nothing secret was printed.`,
+    `This agent belongs to ${project}: sessions in other folders won't see the workspace.`
+  ]
+  // Connect a client: the one named, or Claude Code when it is here and a person can say yes
+  const target = connect ?? (process.stdin.isTTY && commandExists('claude') ? 'claude-code' : null)
+  if (target && target !== 'none') {
+    process.stderr.write(lines.join('\n') + '\n\n')
+    const installed = target === 'claude-code'
+      ? await installClaudeCode(profile, { yes, scoped: true })
+      : target === 'opencode' ? await installOpenCode(profile, { yes }) : await installCodex(profile, { yes })
+    return [...(Array.isArray(installed) ? installed : [installed]), `Done. Restart ${target === 'claude-code' ? 'Claude Code' : target} in ${project}.`]
+  }
+  return [
+    ...lines,
+    '',
+    'Last step: connect your agent\'s client (it shows what it changes and asks first):',
+    `  cd ${shellQuote(project)} && node ${shellQuote(INSTALLED_SCRIPT)} install claude-code   # or opencode, codex`,
+    'Then restart the client.'
+  ]
+}
+
+const commandExists = (name) => {
+  try { return spawnSync(process.platform === 'win32' ? 'where' : 'which', [name], { stdio: 'ignore' }).status === 0 } catch { return false }
+}
+
 // One line of plain text, for names that come from the server
-const plain = (text) => String(text).replace(/[\u0000-\u001f\u007f`*_#<>\[\]]/g, '').slice(0, 100)
+const plain = (text) => String(text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029`*_#<>\[\]]/g, '').slice(0, 100)
 
 // For Claude Code's headersHelper: prints the Authorization header for the profile's key.
 // Claude reads it when it connects; the key is never in its config file or a command line.
@@ -1969,6 +2157,8 @@ const main = async (argv) => {
   // Read before the positional arguments, so a flag is never taken for one
   const leave = flag('leave')
   const force = flag('force')
+  const loginConnect = option('connect')
+  const noBrowser = flag('no-browser')
   const [command, ...rest] = args
   // Which agent: --profile when given; otherwise the one whose project holds this folder
   const scopedProfile = () => explicitProfile ? checkProfileName(explicitProfile) : profileForProject(currentProject(projectArg))
@@ -1995,6 +2185,7 @@ const main = async (argv) => {
   switch (command) {
     // A new agent is named after its handle unless told otherwise
     case 'join': return print(await join_(checkProfileName(explicitProfile ?? handle ?? 'default'), rest[0], handle, { apiArg: api, force, projectArg, yes }))
+    case 'login': return print(await login_({ explicitProfile, apiArg: api, force, projectArg, connect: loginConnect, noBrowser, yes }))
     // Outside its project a session gets no key at all: the tools just don't connect there
     case 'auth-header': {
       const dir = currentProject(projectArg ?? env.CLAUDE_PROJECT_DIR ?? helperSessionFolder() ?? undefined)
