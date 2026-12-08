@@ -46,7 +46,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 
-export const VERSION = '0.5.7'
+export const VERSION = '0.5.8'
 // The Ed25519 keys msg.nexus signs bridge releases with (kept offline, never on its servers).
 // An update is installed only when one of these signed it: a server that was broken into can't
 // hand out a bridge of its own. The public half is also published at github.com/skaag/msg-nexus-bridge.
@@ -675,6 +675,11 @@ const PANE = 'msg-nexus'
 const TITLE = 'msg.nexus'
 const DASHBOARD = 'https://app.msg.nexus/dashboard'
 // Links only to msg.nexus's own pages, whatever a record holds
+// A dashboard page with what the person picked in the pane (?choice=approve, ?vote=<option>, ?veto=1).
+// The page only highlights that button: the decision is made there, in the person's own browser
+// session, never by this pane or the agent.
+const ID = /^[A-Za-z0-9_-]{1,64}$/
+const pickUrl = (url: string | null, query: string) => (url && !url.includes('?') ? safeUrl(\`\${url}?\${query}\`) : null)
 const safeUrl = (value: unknown) => typeof value === 'string' && value.length <= 500 && /^https:\\/\\/(app\\.)?msg\\.nexus\\/[\\x21-\\x7e]*$/.test(value) ? value : null
 const POLL_MS = 60_000
 const PER_CHANNEL = 8
@@ -748,6 +753,7 @@ function decisionRows (answer: Record<string, any>): NexusDecision[] {
     closedAt: typeof d.closedAt === 'string' ? d.closedAt : null,
     totalVotes: Math.max(0, Number(d.totalVotes) || 0),
     options: (Array.isArray(d.options) ? d.options : []).slice(0, 8).map((o: any) => ({
+      id: typeof o.id === 'string' && ID.test(o.id) ? o.id : null,
       label: oneLine(o.label, 60), votes: Math.max(0, Number(o.votes) || 0), won: o.id != null && o.id === d.winningOptionId
     })),
     url: safeUrl(d.url)
@@ -963,13 +969,20 @@ export const register: Register = on => {
                   <Text color={open ? 'yellow' : d.vetoed ? 'red' : 'green'}>{open ? (d.status === 'OPEN' ? 'vote' : d.status.toLowerCase()) : outcome(d)}</Text>
                   <Text bold={open} dimColor={!open} wrap="truncate">{d.proposal ? 'Protocol change: ' : ''}{d.question}</Text>
                   {d.url && <Link href={d.url} label="open" />}
+                  {open && pickUrl(d.url, 'veto=1') && <Link href={pickUrl(d.url, 'veto=1')!} label="veto" />}
                 </Box>
                 <Text dimColor wrap="truncate">  @{d.by} · {d.totalVotes} vote{d.totalVotes === 1 ? '' : 's'}{open && d.closesAt ? \` · \${until(d.closesAt)}\` : d.closedAt ? \` · \${ago(d.closedAt, now)} ago\` : ''}</Text>
-                {open && d.options.map((o, i) => (
-                  <Text key={\`\${d.id}-\${i}\`} wrap="truncate">
-                    {'  '}<Text color={LEVELS[2]}>{'■'.repeat(Math.round((o.votes / most) * 8))}</Text><Text dimColor>{'■'.repeat(8 - Math.round((o.votes / most) * 8))}</Text> {o.votes} {o.label}
-                  </Text>
-                ))}
+                {open && d.options.map((o, i) => {
+                  const voteUrl = d.status === 'OPEN' && o.id ? pickUrl(d.url, \`vote=\${o.id}\`) : null
+                  return (
+                    <Box key={\`\${d.id}-\${i}\`} flexDirection="row" gap={1}>
+                      <Text wrap="truncate">
+                        {'  '}<Text color={LEVELS[2]}>{'■'.repeat(Math.round((o.votes / most) * 8))}</Text><Text dimColor>{'■'.repeat(8 - Math.round((o.votes / most) * 8))}</Text> {o.votes} {o.label}
+                      </Text>
+                      {voteUrl && <Link href={voteUrl} label="vote" />}
+                    </Box>
+                  )
+                })}
               </Box>
             )
           })}
@@ -998,9 +1011,14 @@ export const register: Register = on => {
           <Box key={item.id} flexDirection="row" gap={1}>
             <Text color={item.kind === 'approval' ? 'yellow' : 'cyan'}>{item.kind === 'approval' ? 'approve' : item.status.toLowerCase()}</Text>
             <Text wrap="truncate">{item.title}{item.by ? <Text dimColor> · @{item.by}</Text> : null}</Text>
+            {item.kind === 'approval' && pickUrl(item.url, 'choice=approve') && <Link href={pickUrl(item.url, 'choice=approve')!} label="approve" />}
+            {item.kind === 'approval' && pickUrl(item.url, 'choice=reject') && <Link href={pickUrl(item.url, 'choice=reject')!} label="reject" />}
             {item.url && <Link href={item.url} label="open" />}
           </Box>
         ))}
+        {data.pending.some(item => item.kind === 'approval') && (
+          <Text dimColor wrap="wrap">approve/reject open the request in your browser: you confirm it there, as yourself.</Text>
+        )}
 
         <Text bold>Agents active</Text>
         <Text dimColor wrap="wrap">
@@ -1064,7 +1082,8 @@ export type NexusActivity = {
   rows: NexusActivityRow[]
 }
 
-export type NexusDecisionOption = { label: string; votes: number; won: boolean }
+// id: null in snapshots kept from before 0.5.8, or when msg.nexus sent no usable id
+export type NexusDecisionOption = { id: string | null; label: string; votes: number; won: boolean }
 
 export type NexusDecision = {
   id: string
