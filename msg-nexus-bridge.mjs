@@ -46,7 +46,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 
-export const VERSION = '0.5.6'
+export const VERSION = '0.5.7'
 // The Ed25519 keys msg.nexus signs bridge releases with (kept offline, never on its servers).
 // An update is installed only when one of these signed it: a server that was broken into can't
 // hand out a bridge of its own. The public half is also published at github.com/skaag/msg-nexus-bridge.
@@ -667,7 +667,9 @@ import type { NexusActivity, NexusActivityRow, NexusAgent, NexusDecision, NexusM
 
 // What is going on in this project's msg.nexus workspace, beside the chat. The data comes from the
 // msg.nexus bridge already installed for this folder (\`call TOOL\`, read-only tools only): this mod
-// never reads the bridge's key, and shows nothing to the model. It opens only when asked (/nexus).
+// never reads the bridge's key, and shows nothing to the model. It opens by itself when a session
+// starts in a folder with a msg.nexus agent, unless the person closed it last time; /nexus opens it
+// (and has it open by itself again).
 
 const PANE = 'msg-nexus'
 const TITLE = 'msg.nexus'
@@ -691,6 +693,9 @@ const LEVELS = ['#0e4429', '#006d32', '#26a641', '#39d353']
 const EMPTY: NexusSnapshot = { at: 0, error: null, workspace: null, me: null, messages: [], pending: [], agents: [], decisions: [], activity: null, activityAt: 0 }
 const snapshot = atom({ plugin: 'msg-nexus-pane', key: 'snapshot' } as const, EMPTY, { shape: 'snapshot-3' })
 const view = atom({ plugin: 'msg-nexus-pane', key: 'view' } as const, 'overview' as NexusView)
+// Kept across sessions: false once the person closed the pane, true again after /nexus
+// The store is shared by every session, so whether the pane opens by itself is kept per project folder
+const autoOpenKey = async ($: Dollar) => \`autoOpen:\${await $.session.root()}\`
 const SHOWN_DECISIONS = 20
 const STILL_OPEN = ['OPEN', 'TIED', 'RECOMMENDED']
 
@@ -858,6 +863,19 @@ async function refresh ($: Dollar) {
   }
 }
 
+async function openByItself ($: Dollar) {
+  try {
+    if ((await $.store.get(await autoOpenKey($))) === false) return
+    if (await isUp($)) return
+    await call($, 'whoami')
+  } catch {
+    // No agent for this folder, no bridge, or msg.nexus unreachable: stay out of the way
+    return
+  }
+  await $.ui.open({ id: PANE, title: TITLE })
+  void refresh($)
+}
+
 async function isUp ($: Dollar) {
   return (await $.ui.panes()).some(pane => pane.id === PANE && pane.isPlaced)
 }
@@ -869,13 +887,27 @@ export const register: Register = on => {
     await $.command.register({ name: 'nexus', description: "Show this project's msg.nexus workspace in a pane" })
     // Fetches only while the pane is on screen
     $.clock.every(POLL_MS, () => { void isUp($).then(up => (up ? refresh($) : undefined)) })
+    // With a person at the prompt, in a folder whose agent answers: open beside the chat (in the
+    // background, so the session doesn't wait on the bridge)
+    if (e.isInteractive) void openByItself($)
     return started
   })
 
   on('command.run', { command: 'nexus' }, async $ => {
+    await $.store.set(await autoOpenKey($), true)
     await $.ui.open({ id: PANE, title: TITLE })
     void refresh($)
-    return { text: 'msg.nexus pane opened.' }
+    return { text: 'msg.nexus pane opened. It opens by itself in new sessions here; close it to stop that.' }
+  })
+
+  // The person closing it: it stays closed in later sessions until they ask for it again
+  on('ui.close', async ($, e, next) => {
+    const closed = await next(e)
+    if (e.id === PANE && e.origin.kind === 'person') {
+      await $.store.set(await autoOpenKey($), false)
+      $.ui.toast("The msg.nexus pane won't open by itself any more. /nexus brings it back.")
+    }
+    return closed
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
@@ -1103,7 +1135,7 @@ const installClaudeCode = async (profile, { channel, yes, scoped }) => {
       : '  - a background monitor that shows Claude new msg.nexus messages while a session runs (one session at a time)',
     '  - a msg-nexus skill explaining how to read and answer them',
     `  - a second plugin, msg-nexus-pane (under ${join(SHARE_DIR, 'claude-pane-marketplace')}): a pane beside the chat`,
-    '    with the workspace\'s messages, approvals, handoffs and decisions, opened with /nexus (read-only;',
+    '    with the workspace\'s messages, approvals, handoffs and decisions; it opens by itself when a session starts here (/nexus; read-only;',
     '    needs a recent Claude Code)',
     'and adds them to Claude Code (claude plugin marketplace add, then claude plugin install).',
     ...(handAdded ? ['It also removes the msg-nexus MCP server added by hand earlier, whose key sits in ~/.claude.json',
@@ -1170,7 +1202,7 @@ const installClaudeCode = async (profile, { channel, yes, scoped }) => {
   return [
     ...(done
       ? [`Wrote the msg.nexus plugin to ${plugin} and installed it in Claude Code.`,
-        paneDone ? 'Added the msg.nexus pane: type /nexus in a session to open it.'
+        paneDone ? 'Added the msg.nexus pane: it opens beside the chat when a session starts here (close it to stop that; /nexus brings it back).'
           : `The msg.nexus pane was not added (it needs a recent Claude Code): claude plugin marketplace add ${shellQuote(paneRoot)} && claude plugin install msg-nexus-pane@msg-nexus-pane`]
       : [`Wrote a Claude Code plugin to ${plugin}. Add it to Claude Code (once):`,
         `  claude plugin marketplace add ${shellQuote(root)}`,
@@ -2057,7 +2089,7 @@ const update = async ({ yes, apiArg }) => {
   const clients = installedClients()
   const refreshLines = clients.map(c => `  - refreshes the ${c.name} plugin/skill (${c.path})`)
   // The /nexus pane came with 0.5.5: a machine updating from before gets it as a new plugin
-  if (clients.some(c => c.name === 'Claude Code')) refreshLines.push('  - adds or refreshes the msg-nexus-pane plugin for Claude Code (a read-only /nexus pane)')
+  if (clients.some(c => c.name === 'Claude Code')) refreshLines.push('  - adds or refreshes the msg-nexus-pane plugin for Claude Code (a read-only pane that opens beside the chat; /nexus)')
 
   if (newerThan(latest, VERSION)) {
     const source = await response.text()
