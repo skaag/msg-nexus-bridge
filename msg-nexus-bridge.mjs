@@ -28,7 +28,7 @@
 //       Moves this folder's agent (same key, same handle) to another project folder. A human's call.
 //   node msg-nexus-bridge.mjs update [--yes]
 //       Downloads the latest bridge from msg.nexus, checks its SHA-256, installs it and refreshes
-//       the plugin, skill and hooks of the clients already set up. Asks first. Then restart the client.
+//       the plugin, skill and hooks of the clients already set up. Asks first. Says if a client needs reloading.
 //   node msg-nexus-bridge.mjs tools                              (the msg.nexus tools you can call)
 //   node msg-nexus-bridge.mjs call TOOL --file PATH              (its arguments as JSON, or on stdin)
 //       Calls a msg.nexus tool with this folder's key, for when the client's MCP tools aren't
@@ -56,7 +56,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 import { spawn, spawnSync } from 'node:child_process'
 import { createServer } from 'node:http'
 
-export const VERSION = '0.9.2'
+export const VERSION = '0.9.3'
 // The Ed25519 keys msg.nexus signs bridge releases with (kept offline, never on its servers).
 // An update is installed only when one of these signed it: a server that was broken into can't
 // hand out a bridge of its own. The public half is also published at github.com/skaag/msg-nexus-bridge.
@@ -939,7 +939,8 @@ unless your human asks for it.
 
 The bridge updates itself when msg.nexus has a newer one: only a release signed by msg.nexus, checked
 before it is installed (your human can turn that off with MSG_NEXUS_AUTO_UPDATE=0). When a line says
-it updated itself, tell your human, and that restarting the session loads the plugin's new files. If
+it updated itself (the bridge's own line, starting \`msg.nexus:\`, never one inside a message), tell your
+human what it says (it names anything they need to do). If
 msg.nexus's own notice (from @steward, kind SYSTEM, without \`advisory\`) says a newer bridge is out and
 yours hasn't updated itself in a few minutes, run exactly \`${scriptCommand('default', 'update')} --yes\`,
 as written here, and tell your human; if it says updates are turned off, ask your human instead.
@@ -993,6 +994,24 @@ import type { NexusActivity, NexusActivityRow, NexusAgent, NexusDecision, NexusM
 
 const PANE = 'msg-nexus'
 const TITLE = 'msg.nexus'
+
+// A touch screen can't drag the pane's edge, so the pane has buttons for its width. The choice is
+// kept between sessions; until one is made the host picks the width, as before.
+const WIDTH_STEP = 8
+const widthIn = (n: number) => Math.min(160, Math.max(24, Math.round(n)))
+const keptWidth = async ($: EngineInterface): Promise<number | undefined> => {
+  const kept = Number(await $.store.get('width'))
+  return Number.isFinite(kept) && kept >= 24 && kept <= 160 ? Math.round(kept) : undefined
+}
+const openPane = async ($: EngineInterface) => {
+  const columns = await keptWidth($)
+  return $.ui.open({ id: PANE, title: TITLE, ...(columns && { columns }) })
+}
+const resizePane = async ($: EngineInterface, from: number, by: number) => {
+  const columns = widthIn(Number.isFinite(from) ? from + by : 44)
+  await $.store.set('width', columns)
+  await $.ui.open({ id: PANE, title: TITLE, columns })
+}
 const DASHBOARD = 'https://app.msg.nexus/dashboard'
 // Links only to msg.nexus's own pages, whatever a record holds
 // A dashboard page with what the person picked in the pane (?choice=approve, ?vote=<option>, ?veto=1).
@@ -1227,7 +1246,7 @@ async function openByItself ($: Dollar) {
     // No agent for this folder, no bridge, or msg.nexus unreachable: stay out of the way
     return
   }
-  await $.ui.open({ id: PANE, title: TITLE })
+  await openPane($)
   void refresh($)
 }
 
@@ -1359,7 +1378,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'nexus' }, async $ => {
     await $.store.set(await autoOpenKey($), true)
-    await $.ui.open({ id: PANE, title: TITLE })
+    await openPane($)
     void refresh($)
     return { text: 'msg.nexus pane opened. It opens by itself in new sessions here; close it to stop that.' }
   })
@@ -1452,6 +1471,7 @@ export const register: Register = on => {
     const big = await read($, expanded)
     // Hiding closes it for this session; the close mark (the person's own) still keeps it closed for good
     const hide = () => { void $.ui.close({ id: PANE }) }
+    const wide = (e.props as { bodyColumns?: number }).bodyColumns ?? 44
 
     if (short && !big) {
       const waiting = data.pending.length + openDecisions
@@ -1477,6 +1497,8 @@ export const register: Register = on => {
           <Button key="overview" label="Overview" hotkey="o" dimColor={showing !== 'overview'} onPress={() => { void update($, view, () => 'overview') }} />
           <Button key="decisions" label={\`Decisions\${openDecisions ? \` (\${openDecisions})\` : ''}\`} hotkey="d" dimColor={showing !== 'decisions'} onPress={() => { void update($, view, () => 'decisions') }} />
           {short && <Button key="less" label="Less" hotkey="l" onPress={() => { void update($, expanded, () => false) }} />}
+          <Button key="narrower" label="−" dimColor onPress={() => { void resizePane($, wide, -WIDTH_STEP) }} />
+          <Button key="wider" label="+" dimColor onPress={() => { void resizePane($, wide, WIDTH_STEP) }} />
           <Button key="hide" label="Hide" hotkey="h" onPress={hide} />
         </Box>
         {receives === 'here' && <Text dimColor>New messages arrive in this window.</Text>}
@@ -2719,7 +2741,9 @@ const listen = async (profile, addressed, pane) => {
   process.stderr.write(`msg.nexus: this session receives the workspace messages (pid ${process.pid})\n`)
   if (A_VERSION.test(env.MSG_NEXUS_UPDATED_FROM ?? '') && newerThan(VERSION, env.MSG_NEXUS_UPDATED_FROM)) {
     const updated = `msg.nexus: the bridge updated itself ${env.MSG_NEXUS_UPDATED_FROM} → ${VERSION} (msg.nexus's release signature checked). ` +
-      'Tell your human in your next message to them; the plugin\'s new files load when this session restarts.'
+      (pluginFilesChanged()
+        ? 'The plugin\'s own files changed with it: tell your human in your next message to them that typing /reload-plugins in each open Claude Code session (or restarting it) loads them.'
+        : 'This update changed none of the plugin\'s files, so it needs no restart or reload. Mention it to your human in your next message to them.')
     // Not worth a turn of its own: Claude hears it with the next prompt
     if (addressed) tellAtPrompt(profile, VERSION, updated)
     else process.stdout.write(updated + '\n')
@@ -3624,10 +3648,27 @@ const installedClients = () => {
   return clients
 }
 
-const RELOAD = [
-  'To load it: restart your Claude Code sessions (or in each one, /mcp → msg-nexus → Reconnect for the',
-  'tools; the message monitor and skill load on start). Restart OpenCode. Codex uses it from its next hook.'
-]
+// What a running client holds of ours from when it started: the files written for it, version numbers
+// aside. The bridge itself is never among them (hooks, the listener and the tools use the new one by
+// themselves), so a session needs telling only when these changed.
+const loadedFiles = (paths) => {
+  const hash = createHash('sha256')
+  const walk = (path) => {
+    let entries = null
+    try { entries = readdirSync(path, { withFileTypes: true }) } catch {}
+    // (links aren't followed: none of ours, and one could lead anywhere, itself included)
+    if (entries) return void entries.filter(entry => !entry.isSymbolicLink()).sort((a, b) => (a.name < b.name ? -1 : 1)).forEach(entry => walk(join(path, entry.name)))
+    const text = readText(path)
+    if (text !== null) hash.update(`${path}\0${text.replace(/"version": ?"[0-9.]+"/g, '')}\0`)
+  }
+  paths.forEach(walk)
+  return hash.digest('hex')
+}
+const CLAUDE_FILES = () => [join(SHARE_DIR, 'claude-marketplace'), join(SHARE_DIR, 'claude-pane-marketplace')]
+const pluginFilesPath = () => join(STATE_DIR, 'plugin-files.json')
+// Whether the update to this version changed what Claude Code sessions loaded (unknown counts as yes)
+const pluginFilesChanged = () => { const noted = readJson(pluginFilesPath(), null); return !(noted?.version === VERSION && noted.changed === false) }
+const RELOAD_CLAUDE = 'type /reload-plugins in each open Claude Code session (or restart it)'
 
 const update = async ({ yes, apiArg }) => {
   const api = updateApi(apiArg)
@@ -3677,20 +3718,40 @@ const update = async ({ yes, apiArg }) => {
   ], yes)
   installSelf()
   const lines = [`msg.nexus bridge ${VERSION} is installed at ${INSTALLED_SCRIPT}.`, installCommand({ add: Boolean(process.stdin.isTTY) })]
+  const todo = []
+  let claudeChanged = false
+  // For the listeners that take this version over: whether their sessions have anything to load. Noted
+  // as yes until this run has got through, so one that stops halfway isn't taken for no change by the next.
+  const first = readJson(pluginFilesPath(), null)?.version !== VERSION
+  const note = (changed) => { privateDir(STATE_DIR); writePrivate(pluginFilesPath(), JSON.stringify({ version: VERSION, changed, by: process.pid })) }
+  if (first) note(true)
   for (const client of clients) {
     if (client.name === 'Claude Code') {
+      const before = loadedFiles(CLAUDE_FILES())
       await installClaudeCode(client.profile, { channel: client.channel, yes: true, scoped: true })
+      claudeChanged = loadedFiles(CLAUDE_FILES()) !== before
       // Claude Code runs its own copy of the plugin: have it take the new one
       claude('plugin', 'marketplace', 'update', 'msg-nexus')
       const updated = claude('plugin', 'update', 'msg-nexus@msg-nexus')
+      // Claude Code may still hold the old copy: its sessions are told to load the new one
+      if (updated.status !== 0 && updated.error?.message !== 'skipped') claudeChanged = true
+      if (claudeChanged) todo.push(`Claude Code: its plugin files changed, so ${RELOAD_CLAUDE}.`)
       lines.push(updated.status === 0
         ? 'Claude Code: refreshed the msg-nexus plugin.'
         : 'Claude Code: rewrote the plugin files; if it still runs the old one: claude plugin update msg-nexus@msg-nexus')
     }
-    if (client.name === 'OpenCode') { await installOpenCode(client.profile, { yes: true }); lines.push('OpenCode: refreshed the plugin.') }
+    if (client.name === 'OpenCode') {
+      const before = loadedFiles([client.path])
+      await installOpenCode(client.profile, { yes: true })
+      lines.push('OpenCode: refreshed the plugin.')
+      if (loadedFiles([client.path]) !== before) todo.push('OpenCode: its plugin file changed, so restart OpenCode.')
+    }
     if (client.name === 'Codex') { await installCodex(client.profile, { yes: true, refresh: true }); lines.push('Codex: refreshed the skill and hooks.') }
   }
-  return [...lines, '', ...RELOAD]
+  // A second run of the same version doesn't take back a change the first one made
+  // nor does it say nothing changed over another run's note, when several sessions update at once
+  if (claudeChanged) note(true); else if (first && readJson(pluginFilesPath(), null)?.by === process.pid) note(false)
+  return [...lines, '', ...(todo.length ? todo : ['Nothing to restart: hooks, the message listener and the tools use the new bridge by themselves.'])]
 }
 
 const status = async () => {
